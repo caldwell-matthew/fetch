@@ -1,12 +1,8 @@
 /**
  * What Datadog used to supply: global variables, and a fresh value per run.
- * The values come from CI variables, else `e2e/.env`, else the repo-root `.env` (both git-ignored).
+ * The values come from CI variables, else `e2e/.env`, else the repo-root `.env` (both git-ignored):
+ * playwright.config.ts loads them.
  */
-import * as dotenv from 'dotenv';
-import * as path from 'path';
-
-dotenv.config({ path: path.join(__dirname, '..', '.env') });        // e2e/.env
-dotenv.config({ path: path.join(__dirname, '..', '..', '.env') });  // the repo-root .env
 
 /** `globals.BASE_URL` — reads process.env, and says which name is missing rather than sending "undefined". */
 export const globals: Record<string, string> = new Proxy(

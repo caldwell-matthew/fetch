@@ -33,19 +33,6 @@ def _first_stack_line(stack) -> str:
         return ""
     return str(stack).split("\n")[0][:220]
 
-def _parse_timestamp(raw):
-    if raw is None or (isinstance(raw, float) and pd.isna(raw)):
-        return pd.NaT
-    if isinstance(raw, pd.Timestamp):
-        return raw
-    s = str(raw).strip()
-    if not s:
-        return pd.NaT
-    try:
-        return pd.Timestamp(s.replace("Z", "+00:00"))
-    except (ValueError, TypeError):
-        return raw
-
 def flatten_event_row(ev: dict) -> dict:
     """One dict per RUM error event — becomes one row in the DataFrame."""
     attrs = ev.get("attributes") or {}
@@ -64,7 +51,7 @@ def flatten_event_row(ev: dict) -> dict:
 
     return {
         "rum_event_id": ev.get("id"),
-        "timestamp_utc": _parse_timestamp(attrs.get("timestamp")),
+        "timestamp_utc": pd.to_datetime(attrs.get("timestamp"), utc=True, errors="coerce"),
         "error_type": err.get("type") if err.get("type") is not None else "",
         "error_message": (err.get("message") or "")[:4000],
         "error_handling": err.get("handling"),
@@ -104,34 +91,31 @@ def _rum_error_query() -> str:
     return q
 
 def _last_week_window() -> tuple[datetime, datetime]:
-    """Most recent Mon 00:00 UTC -> following Sun 00:00 UTC (full Mon-Sat inclusive).
+    """The last full week, Sun 00:00 UTC -> the next Sun 00:00 UTC.
 
-    On Sunday: returns this week's Mon-Sat (the week that just ended).
-    On Mon-Sat: returns the *prior* week's Mon-Sat (since the current week
-    isn't complete yet). Safe to re-run within the same week — idempotent.
+    On Sunday that is the week that just ended. Every day until the next Sunday
+    returns the same window, so a late or repeated run loads the same week.
     """
     today = datetime.now(timezone.utc).date()
     days_since_sunday = (today.weekday() + 1) % 7  # Mon=0..Sun=6 -> 1..0
     sunday = today - timedelta(days=days_since_sunday)
     end = datetime(sunday.year, sunday.month, sunday.day, tzinfo=timezone.utc)
-    start = end - timedelta(days=6)
+    start = end - timedelta(days=7)
     return start, end
 
 def fetch_rum_errors_dataframe() -> pd.DataFrame:
     """
-    Pull RUM error events for the most recent completed Mon-Sat (UTC).
+    Pull RUM error events for the last full week, Sunday to Saturday (UTC).
 
-    Intended to be invoked once a week on Sunday. Re-running on Mon-Sat of the
-    same week returns the same window, so safe to retry.
+    Intended to be invoked once a week on Sunday.
 
     Environment: DD_API_KEY, DD_APP_KEY, optional DD_RUM_QUERY, DD_RUM_APP_ID,
-    DD_RUM_MAX_EVENTS (default cap 10000).
+    DD_RUM_MAX_EVENTS (default: no cap; a cap keeps the newest events).
     """
     start, end = _last_week_window()
     query = _rum_error_query()
-    cap = int(os.environ.get("DD_RUM_MAX_EVENTS") or "10000")
+    cap = int(os.environ.get("DD_RUM_MAX_EVENTS") or "0")
     rows: list[dict] = []
-    truncated = False
     with ApiClient(configuration) as api_client:
         rum = RUMApi(api_client)
         gen = rum.list_rum_events_with_pagination(
@@ -139,13 +123,13 @@ def fetch_rum_errors_dataframe() -> pd.DataFrame:
             filter_from=start,
             filter_to=end,
             sort=RUMSort.TIMESTAMP_DESCENDING,
-            page_limit=100,
+            page_limit=1000,  # the API's maximum
         )
         for ev in gen:
-            rows.append(flatten_event_row(ev.to_dict()))
-            if len(rows) >= cap:
-                truncated = True
+            if cap and len(rows) >= cap:
+                print(f"WARNING: stopped at DD_RUM_MAX_EVENTS={cap}; the week's older errors are missing")
                 break
+            rows.append(flatten_event_row(ev.to_dict()))
 
     if not rows:
         df = pd.DataFrame(columns=list(flatten_event_row({}).keys()))

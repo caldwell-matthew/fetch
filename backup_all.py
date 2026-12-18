@@ -3,7 +3,7 @@
 Files are named `<public_id>__<safe name>.json` because Datadog allows duplicate names (fetch.py
 names them by name alone, so duplicates overwrite each other). An index.json lists them all.
 """
-import datetime, json, os
+import datetime, json, os, sys
 from fetch import ApiClient, BACKUP_DIR, SyntheticsApi, configuration
 
 OUT = os.path.join(BACKUP_DIR, datetime.datetime.now().strftime("%Y-%m-%d_%H%M"))
@@ -18,7 +18,8 @@ with ApiClient(configuration) as c:
     for i, t in enumerate(tests, 1):
         pid, name, typ = t["public_id"], t.get("name"), t.get("type")
         try:
-            full = (api.get_browser_test(pid) if typ == "browser" else api.get_api_test(pid)).to_dict()
+            get = {"browser": api.get_browser_test, "mobile": api.get_mobile_test}.get(typ, api.get_api_test)
+            full = get(pid).to_dict()
         except Exception as e:
             failed.append((pid, name, f"{type(e).__name__}: {e}"))
             continue
@@ -34,3 +35,4 @@ json.dump({"pulled": datetime.datetime.now().isoformat(timespec="seconds"), "cou
 print(f"saved {len(index)} files to {OUT}")
 if failed:
     print("FAILED:", failed)
+    sys.exit(1)

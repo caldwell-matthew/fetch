@@ -15,7 +15,7 @@ WHAT IT REPLAYS, WITH DATADOG'S RULES
     goToUrl, wait, click, typeText, pressKey, assertPageContains, assertPageLacks, assertElementPresent,
     assertElementContent (contains), assertFromJavascript, playSubTest, uploadFiles
     - every step POLLS until its `timeout` (Datadog's default 60s when unset)
-    - a locator matching MORE THAN ONE element fails ("Multiple elements found")
+    - a locator matching MORE THAN ONE VISIBLE element fails ("Multiple elements found")
     - `allowFailure` + not critical -> the test still passes
       `allowFailure` + `isCritical` -> the test fails, later steps still run
       neither -> the test fails and later steps are SKIPPED, except `alwaysExecute`
@@ -50,6 +50,10 @@ OUT = os.path.join(HERE, "replay_runs")
 
 # Datadog's browser-test devices.
 DEVICES = {"tablet": (768, 1020), "mobile_small": (320, 550), "laptop_large": (1440, 1100)}
+# Keeps Datadog RUM out, so a replay is not recorded, or billed, as a real user. US1 hosts, as in
+# e2e/playwright.config.ts: add your own site's intake host if it differs.
+NO_RUM = "--host-resolver-rules=" + ", ".join(
+    f"MAP {h} ~NOTFOUND, MAP *.{h} ~NOTFOUND" for h in ("datadoghq-browser-agent.com", "browser-intake-datadoghq.com"))
 DEFAULT_TIMEOUT = 60      # seconds - Datadog's default for an untimed step
 POLL = 0.5
 ACTION_MS = 2000          # one click/type attempt; scaled up under --slow-mo (every action is delayed)
@@ -62,12 +66,24 @@ class StepError(Exception):
 # ------------------------------------------------------------------------------------ loading
 def find_test(ref):
     """A full test name, or a prefix only one test has -> its JSON."""
+    ref = ref.replace("/", "_")      # as fetch.py names the files
     files = glob.glob(os.path.join(TESTS, "*.json"))
     hits = ([f for f in files if os.path.basename(f)[:-5] == ref]
             or [f for f in files if os.path.basename(f).startswith(ref)])
     if len(hits) != 1:
         raise SystemExit(f"{ref!r} matches {len(hits)} tests in {TESTS}")
     return json.load(open(hits[0]))["details"]
+
+
+def find_subtest(step):
+    """By ID, never by a similar name: the step may be renamed, or its test not downloaded."""
+    wanted = step["params"]["subtestPublicId"]
+    likely = step.get("name", "").replace("/", "_") + ".json"
+    for path in sorted(glob.glob(os.path.join(TESTS, "*.json")), key=lambda f: os.path.basename(f) != likely):
+        details = json.load(open(path))["details"]
+        if details.get("public_id") == wanted:
+            return details
+    raise SystemExit(f"subtest {step.get('name')!r} ({wanted}) is not in {TESTS} - fetch it first")
 
 
 def global_values(names):
@@ -88,13 +104,14 @@ def global_values(names):
 
 
 def local_value(var):
-    """A per-run local variable from its pattern, e.g. `{{ numeric(8) }}`."""
-    m = re.search(r"(numeric|alphanumeric|alphabetic)\((\d+)\)", var.get("pattern") or "")
-    if not m:
+    """A per-run local variable from its pattern, e.g. `qa+{{ numeric(8) }}@example.com`."""
+    pools = {"numeric": string.digits, "alphabetic": string.ascii_letters,
+             "alphanumeric": string.ascii_letters + string.digits}
+    value = re.sub(r"\{\{\s*(numeric|alphanumeric|alphabetic)\((\d+)\)\s*\}\}",
+                   lambda m: "".join(random.choices(pools[m.group(1)], k=int(m.group(2)))), var.get("pattern") or "")
+    if not value or "{{" in value:       # another kind of pattern, e.g. a date
         return var.get("example") or ""
-    pool = {"numeric": string.digits, "alphabetic": string.ascii_letters,
-            "alphanumeric": string.ascii_letters + string.digits}[m.group(1)]
-    return "".join(random.choice(pool) for _ in range(int(m.group(2))))
+    return value
 
 
 def collect_variables(details, seen=None):
@@ -107,9 +124,9 @@ def collect_variables(details, seen=None):
         elif v.get("type") == "text":
             locals_[v["name"]] = local_value(v)
     for s in details["steps"]:
-        if s["type"] == "playSubTest" and s["name"] not in seen:
-            seen.add(s["name"])
-            n2, l2 = collect_variables(find_test(s["name"]), seen)
+        if s["type"] == "playSubTest" and s["params"]["subtestPublicId"] not in seen:
+            seen.add(s["params"]["subtestPublicId"])
+            n2, l2 = collect_variables(find_subtest(s), seen)
             names |= n2
             locals_ = {**l2, **locals_}
     return names, locals_
@@ -155,8 +172,11 @@ def one_element(page, xp, must_be_visible):
     n = loc.count()
     if n == 0:
         raise StepError(f"No element found using locator: {xp}")
-    if n > 1:
-        raise StepError(f"Multiple elements found using locator: {xp}")
+    if n > 1:                # closed menus and modals can leave hidden copies in the page
+        visible = [i for i in range(n) if loc.nth(i).is_visible()]
+        if len(visible) != 1:
+            raise StepError(f"Multiple elements found using locator: {xp} ({n} matched, {len(visible)} visible)")
+        loc = loc.nth(visible[0])
     if must_be_visible and not loc.is_visible():
         raise StepError(f"Element located but it's invisible: {xp}")
     return loc
@@ -175,19 +195,20 @@ def pw_reason(err):
 FORCE_AFTER = 3           # strict attempts before a forced click (a moving element usually settles)
 
 
-def act(loc, how, forced_steps, attempts):
+def click(loc, forced_steps, attempts):
     """Datadog's click is less strict than Playwright's actionability checks (a covered or
-    partly scrolled element still gets clicked there). Try the strict action first; on an
-    actionability refusal retry with `force` - a real mouse event at the element's centre - and
-    record that the step needed it, so the gap stays visible in the report."""
+    partly scrolled element still gets clicked there). Try the strict click first; on an
+    actionability refusal send the event to the element itself, and record that the step needed it,
+    so the gap stays visible in the report. Not `click(force=True)`: that is a real mouse event at
+    those coordinates, so whatever covers the element gets it and the step passes anyway."""
     try:
-        how(loc, False)
+        loc.click(timeout=ACTION_MS)
     except Exception as strict:
         attempts.append(1)
         if len(attempts) < FORCE_AFTER:
-            raise StepError(pw_reason(strict))       # poll() retries the strict action
+            raise StepError(pw_reason(strict))       # poll() retries the strict click
         try:
-            how(loc, True)
+            loc.dispatch_event("click", timeout=ACTION_MS)
             forced_steps.append(pw_reason(strict))
         except Exception as forced:
             err = StepError(f"{pw_reason(strict)} (forced retry: {pw_reason(forced)})")
@@ -255,27 +276,28 @@ def run_step(page, step, variables, timeout, forced_steps):
     elif t == "click":
         xp = sub(xpath_of(p), variables)
         attempts = []
-        poll(lambda: act(one_element(page, xp, True),
-                         lambda l, force: l.click(timeout=ACTION_MS, force=force), forced_steps, attempts),
-             timeout, "click")
+        poll(lambda: click(one_element(page, xp, True), forced_steps, attempts), timeout, "click")
     elif t == "typeText":
-        xp = sub(xpath_of(p), variables)
-        text, attempts = sub(p["value"], variables), []
-        poll(lambda: act(one_element(page, xp, True),
-                         lambda l, force: (l.click(timeout=ACTION_MS, force=force) if force else l.focus(timeout=ACTION_MS),
-                                           l.press_sequentially(text)), forced_steps, attempts), timeout, "typeText")
+        xp, text = sub(xpath_of(p), variables), sub(p["value"], variables)
+
+        def type_text():
+            loc = one_element(page, xp, True)
+            loc.focus(timeout=ACTION_MS)
+            loc.press_sequentially(text)
+            return True
+        poll(type_text, timeout, "typeText")
     elif t == "assertElementPresent":
         xp = sub(xpath_of(p), variables)
         poll(lambda: bool(one_element(page, xp, False)), timeout, "assertElementPresent")
     elif t == "assertElementContent":
         xp, want = sub(xpath_of(p), variables), sub(p["value"], variables)
         if p.get("check") != "contains":
-            raise StepError(f"assertElementContent check {p.get('check')!r} is not implemented locally")
+            raise NotImplementedError(f"assertElementContent check {p.get('check')!r}")
 
         def contains():
             el = one_element(page, xp, False)
-            got = el.evaluate("e => ('value' in e && e.value) ? e.value : (e.textContent || '')")
-            if want not in got:
+            got = el.evaluate("e => (e.matches('input, textarea, select') ? e.value : e.textContent) || ''")
+            if " ".join(want.split()) not in " ".join(got.split()):
                 raise StepError(f"Element content {got[:80]!r} does not contain {want!r}")
             return True
         poll(contains, timeout, "assertElementContent")
@@ -341,7 +363,7 @@ class Run:
                 if step["type"] == "playSubTest":
                     print(f"{pad}##   {name}")
                     # Subtests share local variables BY NAME, as on Datadog: the first definition wins.
-                    if not self.steps(find_test(name)["steps"], depth + 1):
+                    if not self.steps(find_subtest(step)["steps"], depth + 1):
                         error = "Sub-test failed"
                 else:
                     forced = []
@@ -409,7 +431,7 @@ def main():
     names, locals_ = collect_variables({**details, "steps": steps})
     variables = {**global_values(names), **locals_}
 
-    device = args.device or (details.get("options", {}).get("device_ids") or ["chrome.tablet"])[0].replace("chrome.", "")
+    device = args.device or (details.get("options", {}).get("device_ids") or ["chrome.tablet"])[0].split(".")[-1]
     w, h = DEVICES.get(device, DEVICES["tablet"])
     shots = os.path.join(OUT, details["name"])
     os.makedirs(shots, exist_ok=True)
@@ -421,7 +443,7 @@ def main():
     lock = replay_lock()
     t0 = time.time()
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=not args.headed, slow_mo=args.slow_mo)
+        browser = pw.chromium.launch(headless=not args.headed, slow_mo=args.slow_mo, args=[NO_RUM])
         context = browser.new_context(viewport={"width": w, "height": h}, screen={"width": w, "height": h})
         if args.trace:
             context.tracing.start(screenshots=True, snapshots=True, sources=False)

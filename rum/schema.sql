@@ -31,8 +31,6 @@ CREATE TABLE dbo.rum_errors (
     os_version_major      NVARCHAR(16),
     browser_name          NVARCHAR(64),
     browser_version_major NVARCHAR(16),
-    fetch_window_from     DATETIME2,
-    fetch_window_to       DATETIME2,
     inserted_at           DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME()
 );
 

@@ -3,10 +3,11 @@
 #   Created By  : Matthew Caldwell
 #   Description : Script to 'fetch' and 'throw' Datadog tests
 
-import json, os, re, certifi
+import copy, json, os, re, certifi
 from datetime import datetime
 from dotenv import load_dotenv
 from datadog_api_client import ApiClient
+from datadog_api_client.exceptions import NotFoundException
 from datadog_api_client.v1 import Configuration
 from datadog_api_client.v1.api.authentication_api import AuthenticationApi
 from datadog_api_client.v1.api.synthetics_api import SyntheticsApi
@@ -30,11 +31,12 @@ os.makedirs(BACKUP_DIR, exist_ok=True)
 
 #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~#
 # Validate API
-#   Confirm that Datadog API is connected/working. Should return True, otherwise False
+#   Confirm that the Datadog API key works. Returns True; a bad key raises ForbiddenException
 def validate_api():
-    print("Datadog API Working...")
     with ApiClient(configuration) as api_client:
-        return AuthenticationApi(api_client).validate()
+        AuthenticationApi(api_client).validate()
+    print("Datadog API Working...")
+    return True
 
 #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~#
 # JSON Processing and Extracting 
@@ -58,138 +60,108 @@ def extract_json(file_name, dir=MAIN_DIR):
         return json.load(file)["details"]
 
 #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~#
-# Fetch Datadog tests and convert into JSON
+# Download one browser test into a directory ("/" cannot be in a file name)
+def file_name_of(test_name):
+    return test_name.replace("/", "_")
+
+def save_test(API, public_id, dir):
+    details = API.get_browser_test(public_id).to_dict()
+    process_to_json({"test_name": details["name"], "details": details}, file_name_of(details["name"]) + ".json", dir)
+    print("Caught: " + details["name"])
+
+#~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~#
+# Fetch Datadog browser tests and convert into JSON
 #   fetch() can be of type "full", "quick", or "single" (if given a testname)
+#   Returns False if a test failed to download, or if the "single" test does not exist
 def fetch(type="full", t_name="_", dir=MAIN_DIR):
     with ApiClient(configuration) as api_client:
         API = SyntheticsApi(api_client)
 
-    # Get all existing tests on Datadog
-    tests = API.list_tests().to_dict()["tests"]
-    
-    # Only fetch/process new tests that do not exist
-    if type == "quick":
-        existing_files = [file[:-5] for file in os.listdir(dir)]
-        tests = [test for test in tests if test["name"] not in existing_files]
+        # Get all existing browser tests on Datadog. Other types have no steps: see backup_all.py
+        tests = [test for test in API.list_tests().to_dict()["tests"] if test["type"] == "browser"]
 
-    # Convert to JSON
-    print("\nFetching tests...")    
-    for test in tests:
-        test_name = test["name"]
-        # Only fetch one specific test by name if type "single"
-        if type == "single" and test_name != t_name:
-            continue
-        # Otherwise fetch everything
-        try:
-            test_details = API.get_browser_test(test["public_id"]).to_dict()
-            formatted_test = {
-                "test_name": test_name, 
-                "details": test_details
-            }
-            process_to_json(formatted_test, f"{test_name}.json", dir)
-            print("Caught: " + formatted_test["test_name"])
-        except Exception as e:
-            print("ERROR. Check if test " + test_name + " exists")
-            print(os.path.join(dir + "/", test_name + ".json"))
-            print(e)
-            return False
+        # Only fetch/process new tests that do not exist
+        if type == "quick":
+            existing_files = [file[:-5] for file in os.listdir(dir)]
+            tests = [test for test in tests if file_name_of(test["name"]) not in existing_files]
+        # Only fetch one specific test by name
+        elif type == "single":
+            tests = [test for test in tests if test["name"] == t_name]
+            if not tests:
+                print("ERROR. No browser test is named " + t_name)
+                return False
+
+        print("\nFetching tests...")
+        failed = []
+        for test in tests:
+            try:
+                save_test(API, test["public_id"], dir)
+            except Exception as e:
+                failed.append(test["name"])
+                print("ERROR. Could not fetch " + test["name"])
+                print(e)
 
     print("\n~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~")
-    print("Completed " + type + " fetch of " + str(len(tests)) + " tests.")
+    print(f"Completed {type} fetch of {len(tests) - len(failed)} of {len(tests)} tests.")
+    if failed:
+        print("FAILED: " + ", ".join(failed))
     print("~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n")
-    return True
+    return not failed
+
+#~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~#
+# Update a test on Datadog, or create it if it is not there. Returns its public_id
+#   Only "not found" may create: any other error (rate limit, bad data...) would make a duplicate
+FIELDS = ("name", "config", "message", "options", "type", "locations", "steps", "tags")
+
+def upload(API, data):
+    body = {field: data[field] for field in FIELDS if field in data}
+    if data.get("public_id"):
+        try:
+            API.update_browser_test(data["public_id"], body)
+            print(data["name"] + " modified!")
+            return data["public_id"]
+        except NotFoundException:
+            pass
+    if "status" in data:
+        body["status"] = data["status"]  # a paused test must not come back running
+    public_id = API.create_synthetics_browser_test(body).to_dict()["public_id"]
+    print(data["name"] + " created!")
+    return public_id
 
 #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~#
 # Throw (edit or create) a Datadog test from JSON, then fetch it
+#   If the upload fails it raises, and the local file is left as it was
 def throw(t_file, dir=MAIN_DIR):
     data = extract_json(t_file, dir)
-    # if fetch("single", data["name"])["does_exist"]:
-    #     return
-    modify_test = {
-        "name": data["name"],
-        "config": data["config"],
-        "message": data["message"],
-        "options": data["options"],
-        "type": data["type"],
-        "locations": data["locations"],
-        "steps": data["steps"],
-        "tags": data["tags"]
-    }
+    print("\nThrowing " + t_file + "...")
     with ApiClient(configuration) as api_client:
         API = SyntheticsApi(api_client)
-    try:
-        API.update_browser_test(data["public_id"], modify_test)
-        print(modify_test["name"] + " modified!")
-    except:
-        try:
-            API.create_synthetics_browser_test(modify_test)
-            print("\nThrowing "+ t_file + "...")
-            print(modify_test["name"] + " created!")
-        except:
-            pass
-    fetch("single", modify_test["name"], dir)
+        save_test(API, upload(API, data), dir)
     return True
 
 #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~#
-# Bulk traversal/edit of every JSON file in a directory
+# Bulk traversal/edit of every JSON file in a directory. Only throws the tests that the edit changed
 def traversal_edit(edit_type="", dir=MAIN_DIR):
     for file in os.listdir(dir):
-        file_path = os.path.join(dir, file)
-        with open(file_path, 'r') as file:
-            data = json.load(file)
-        edit(data, edit_type, dir)
-        with open(file_path, 'w') as file:
-            json.dump(data, file, indent=4)
-        file_name_full = os.path.basename(file_path)
-        file_name = os.path.splitext(file_name_full)[0]
-        throw(file_name, dir)
+        file_name, ext = os.path.splitext(file)
+        if ext != ".json":
+            continue
+        with open(os.path.join(dir, file), 'r') as f:
+            original = json.load(f)
+        data = copy.deepcopy(original)
+        edit(data, edit_type)
+        if data == original:
+            continue
+        process_to_json(data, file, dir)
+        try:
+            throw(file_name, dir)
+        except Exception:
+            process_to_json(original, file, dir)  # or the next run would see no change, and skip it
+            raise
 
 #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~#
 # Edit content within a JSON file, edit type varies
-def edit(data, type, dir=MAIN_DIR):
-    # ID Edit (Don't use directly. Used with edit("restore")
-    #   Converts 'OLD_ID' -> 'NEW_ID' 
-    #   Step through every reference to the subtest or nested test and update id      
-    if type == "id":
-        for step in data["details"]["steps"]:
-            if step["type"] == "playSubTest":
-                new_step_id = extract_json(step["name"], dir)["public_id"]
-                step["params"]["subtestPublicId"] = new_step_id
-                for layered_sub_test in extract_json(step["name"], dir)["steps"]:
-                    if layered_sub_test["type"] == "playSubTest":
-                        new_layered_step_id = extract_json(layered_sub_test["name"], dir)["public_id"]
-                        layered_sub_test["params"]["subtestPublicId"] = new_layered_step_id
-
-    # Regeneration Edit
-    #   Recursivly throws, fetches, and updates ids to rebuild all tests on Datadog.com
-    #   See full_restore() for more information
-    if type == "restore":
-        test_name = data["details"]["name"]
-        if fetch("single", test_name, dir):
-            return
-        else:
-            all_exist = False
-            for step in data["details"]["steps"]:
-                if step["type"] == "playSubTest":
-                    edit(data, "id", dir)
-                    all_exist = fetch("single", step["name"])["does_exist"]
-                    if not all_exist:
-                        break
-            if all_exist:
-                throw(test_name, dir)
-                return
-            print("\nRestoration of " + test_name + " in progress...")
-            for step in data["details"]["steps"]:
-                if step["type"] == "playSubTest":
-                    print("  Subtest: " + str(step["name"]))                  
-                    for layered_sub_test in extract_json(step["name"])["steps"]:
-                        if layered_sub_test["type"] == "playSubTest":
-                            print("    Nested Subtest: " + str(layered_sub_test["name"]))  
-            fetch("full", "_", dir)       
-            for step in data["details"]["steps"]:
-                if step["type"] == "playSubTest":
-                    edit(data, "id", dir)
-            
+def edit(data, type):
     # Xpath Edit (CHANGE AS NEEDED)
     #   Rewrites XPATH locators, e.g. //a[@data-tip="Home"] -> //a[@data-tooltip-content="Home"]
     if type == "xpath":
@@ -222,18 +194,56 @@ def edit(data, type, dir=MAIN_DIR):
                 }
 
 #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~#
-# Completly rebuild, throw, and fetch all Datadog tests from JSON backup
-#   To fully restore parent, child-tests, and sub-child-tests, it has to run 3 times
-#   This takes a minute or so to work to reconstruct everything
+# Rebuild all browser tests on Datadog from a directory of backup_all.py or fetch() files
+#   Subtests go first, so that each parent can be pointed at its subtests' new ids.
+#   Tests that still exist are set back to the backup. Safe to run again after a failure:
+#   .restored_ids remembers which tests were already created.
 def full_restore(dir=MAIN_DIR):
     print("Beginning full restore...")
-    L = ["Sub-Child", "Child", "Parent"]
-    for layer in range(3):
-        traversal_edit("restore", dir)
-        print("\n~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~")
-        print(L[layer] + " layer successfully restored!")
-        print("~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~")
-        layer += 1
+    tests = {}
+    for file in os.listdir(dir):
+        if file.endswith(".json"):
+            with open(os.path.join(dir, file), 'r') as f:
+                data = json.load(f)
+            details = data.get("details", data)  # backup_all.py files have no "details"
+            if "public_id" in details:           # not its index.json
+                tests[details["public_id"]] = details
+
+    ids_path = os.path.join(dir, ".restored_ids")
+    new_ids = {}
+    if os.path.exists(ids_path):
+        with open(ids_path, 'r') as f:
+            new_ids = json.load(f)
+    done, failed = set(), []
+
+    with ApiClient(configuration) as api_client:
+        API = SyntheticsApi(api_client)
+
+        def restore(old_id):
+            if old_id not in done:
+                details = tests[old_id]
+                for step in details["steps"]:
+                    if step["type"] == "playSubTest" and step["params"]["subtestPublicId"] in tests:
+                        step["params"]["subtestPublicId"] = restore(step["params"]["subtestPublicId"])
+                new_ids[old_id] = upload(API, {**details, "public_id": new_ids.get(old_id, old_id)})
+                done.add(old_id)
+                with open(ids_path, "w") as f:
+                    json.dump(new_ids, f)
+            return new_ids[old_id]
+
+        for old_id, details in tests.items():
+            if details["type"] != "browser":
+                failed.append(details["name"] + " (not a browser test: restore it by hand)")
+                continue
+            try:
+                restore(old_id)
+            except Exception as e:
+                failed.append(f"{details['name']} ({e})")
+
+    print(f"\nRestored {len(done)} of {len(tests)} tests. Run fetch() to download them with their new ids.")
+    if failed:
+        print("NOT RESTORED:\n  " + "\n  ".join(failed))
+    return not failed
 
 #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~#
 # Delete tests

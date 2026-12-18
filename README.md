@@ -1,4 +1,4 @@
-<img src="./fetch_logo.png" alt="Fetch" height="200"/>
+<img src="./fetch_logo.svg" alt="Fetch" height="200"/>
 
 Tools for getting things in and out of Datadog.
 
@@ -30,7 +30,8 @@ Every key, host and login is read from `.env` or the environment. Datadog keys:
 .venv/bin/python replay.py "My Test"
 ```
 
-`throw()`, `delete()` and `nuke()` change your Datadog account. Read [DOCS.md](DOCS.md) first.
+`throw()`, `traversal_edit()`, `full_restore()`, `delete()` and `nuke()` change your Datadog account. Read
+[DOCS.md](DOCS.md) first.
 
 ## RUM errors
 
@@ -40,8 +41,10 @@ Every key, host and login is read from `.env` or the environment. Datadog keys:
 ```
 
 To load them weekly, create the table with `rum/schema.sql`, build `rum/Dockerfile` as a Lambda image, set the
-`DD_*` and `SQL_*` variables on the function, and schedule it for Sundays. Each run appends, so running twice in a
-week stores that week twice. The rows include user names, ids and cities: treat the table as personal data.
+`DD_*` and `SQL_*` variables on the function, and schedule it for Sundays. Raise the function's timeout (15 minutes
+is the maximum) and memory (1024 MB is a fair start): AWS's defaults, 3 seconds and 128 MB, are too small. Each run
+loads the last full week, Sunday to Saturday UTC, and skips events already in the table, so a repeated run is safe.
+The rows include user names, ids and cities: treat the table as personal data.
 
 ## Playwright
 

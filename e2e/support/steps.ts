@@ -31,19 +31,24 @@ export function el(page: Page, xpath: string): Locator {
  */
 export async function one(page: Page, xpath: string, timeout = DEFAULT_TIMEOUT): Promise<Locator> {
   const all = el(page, xpath);
+  let found = all;
   await poll(`Locate ${xpath}`, timeout, async () => {
-    if ((await all.count()) === 0) throw new Error(`No element found using locator: ${xpath}`);
+    const total = await all.count();
+    if (total === 0) throw new Error(`No element found using locator: ${xpath}`);
+    if (total === 1) {
+      found = all;
+      return;
+    }
+    const visible: number[] = [];
+    for (let i = 0; i < total; i++) {
+      if (await all.nth(i).isVisible()) visible.push(i);
+    }
+    if (visible.length !== 1) {
+      throw new Error(`Multiple elements found using locator: ${xpath} (${total} matched, ${visible.length} of them visible)`);
+    }
+    found = all.nth(visible[0]);
   });
-  const total = await all.count();
-  if (total === 1) return all;
-  const visible: number[] = [];
-  for (let i = 0; i < total; i++) {
-    if (await all.nth(i).isVisible()) visible.push(i);
-  }
-  if (visible.length === 1) return all.nth(visible[0]);
-  throw new Error(
-    `Multiple elements found using locator: ${xpath} (${total} matched, ${visible.length} of them visible)`,
-  );
+  return found;
 }
 
 /**
@@ -84,14 +89,26 @@ export async function click(page: Page, xpath: string, timeout = DEFAULT_TIMEOUT
  * `typeText` — Datadog types character by character and APPENDS to what is there, which is
  * why the tests click the field and select its contents first. `fill()` would replace the value in
  * one event: fine for a plain input, wrong for a field whose filter reacts to each keystroke.
+ *
+ * `secret`: a failure reports the lengths only — the error lands in logs and reports.
  */
-/** `secret`: a failure reports the lengths only — the error lands in logs and reports. */
 export async function typeText(
   page: Page, xpath: string, value: string, timeout = DEFAULT_TIMEOUT, opts: { secret?: boolean } = {},
 ): Promise<void> {
   const locator = await one(page, xpath, timeout);
+  let before: string | null | undefined; // the field's text, less the selected part that typing replaces
   await poll(`Type into ${xpath}`, timeout, async () => {
     await locator.focus({ timeout: Math.min(5_000, timeout) });
+    if (before === undefined) {
+      before = await locator.evaluate((e) => {
+        if (!(e instanceof HTMLInputElement || e instanceof HTMLTextAreaElement)) return null;
+        // An email or number field does not say where its selection is, only what is selected.
+        if (e.selectionStart === null) return e.value.replace(String(getSelection()), '');
+        return e.value.slice(0, e.selectionStart) + e.value.slice(e.selectionEnd!);
+      });
+    } else if (before !== null) {
+      await locator.fill(before); // a retry: clear what the failed attempt left behind
+    }
     // No per-key delay: a form that re-renders while being typed into wipes a slow typist's characters.
     await locator.pressSequentially(value);
     const got = await locator.inputValue().catch(() => null);
@@ -171,14 +188,21 @@ export async function assertElementPresent(page: Page, xpath: string, timeout = 
   await expect(await one(page, xpath, timeout)).toBeVisible({ timeout });
 }
 
-/** `assertElementContent` (check: contains). */
+/** `assertElementContent` (check: contains) — a form field's value, or any other element's text. */
 export async function assertElementContent(
   page: Page,
   xpath: string,
   value: string,
   timeout = DEFAULT_TIMEOUT,
 ): Promise<void> {
-  await expect(await one(page, xpath, timeout)).toContainText(value, { timeout });
+  const locator = await one(page, xpath, timeout);
+  const squash = (s: string) => s.replace(/\s+/g, ' ').trim();
+  await poll(`Content of ${xpath}`, timeout, async () => {
+    const got = await locator.evaluate((e) => (e.matches('input, textarea, select') ? (e as HTMLInputElement).value : e.textContent) ?? '');
+    if (!squash(got).includes(squash(value))) {
+      throw new Error(`${JSON.stringify(squash(got).slice(0, 80))} does not contain ${JSON.stringify(value)}`);
+    }
+  });
 }
 
 /**
