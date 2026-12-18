@@ -1,0 +1,19 @@
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+.pytest_cache/
+.coverage
+.DS_Store
+node_modules/
+# Downloaded tests and run output hold data from the Datadog org and the site under test
+dd_tests/
+dd_tests_backup/
+fetch_testing/
+replay_runs/
+replay_files/
+e2e/fixtures/
+e2e/results/
+e2e/playwright-report/
+e2e/test-results/
